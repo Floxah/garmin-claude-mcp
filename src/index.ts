@@ -1,12 +1,32 @@
+// Garmin coach connector: Claude <-> intervals.icu <-> Garmin.
+// Based on github.com/AudiFykse/garmin-claude-mcp (MIT). Changes: research/web tools removed,
+// hardened login page, Europe/Amsterdam dates, weekly overview tool, safer update/delete.
 import { McpAgent } from "agents/mcp";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 
 const BASE = "https://intervals.icu/api/v1";
+const TZ = "Europe/Amsterdam";
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+// Today (+ offset days) as YYYY-MM-DD in the athlete's time zone.
+function ymd(offsetDays = 0) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" })
+    .format(new Date(Date.now() + offsetDays * 86400000));
+}
+function addDays(date: string, n: number) {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+}
+// Monday of the week containing date (YYYY-MM-DD).
+function weekStart(date: string) {
+  if (!DATE.test(date)) return "";
+  const dow = (new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7;
+  return addDays(date, -dow);
+}
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Intervals.icu", version: "1.0.0" });
+  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.1.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -50,37 +70,42 @@ export class MyMCP extends McpAgent {
 
   async init() {
     const athlete = this.env.INTERVALS_ATHLETE_ID;
+    const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 
     this.server.tool(
       "getRecentActivities",
+      "Completed activities (synced from Garmin) for the last N days. Includes feel/RPE and notes when recorded.",
       {
-        days: z.number().optional().describe("Days back, default 14"),
-        compact: z.boolean().optional().describe("Return only the core fields per activity (much smaller payload)"),
+        days: z.number().int().min(1).max(365).optional().describe("Days back, default 14"),
+        compact: z.boolean().optional().describe("Return only the core fields per activity (much smaller payload). Default true."),
       },
-      async ({ days = 14, compact = false }) => {
-        const oldest = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-        const data = await this.icu(`/athlete/${athlete}/activities?oldest=${oldest}`);
-        if (!compact || !Array.isArray(data)) return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      async ({ days = 14, compact = true }) => {
+        const data = await this.icu(`/athlete/${athlete}/activities?oldest=${ymd(-days)}&newest=${ymd(0)}`);
+        if (!compact || !Array.isArray(data)) return json(data);
         const keep = ["id", "name", "type", "start_date_local", "moving_time", "elapsed_time", "distance", "total_elevation_gain",
-          "average_heartrate", "max_heartrate", "gap", "icu_training_load", "icu_hr_zone_times", "icu_ignore_hr",
-          "icu_aerobic_decoupling", "aerobic_decoupling", "icu_decoupling", "decoupling", "lthr", "pa_hr", "average_cadence", "icu_average_watts", "average_speed"];
-        const rows = (data as any[]).map((a) => Object.fromEntries(keep.filter((k) => a[k] != null).map((k) => [k, a[k]])));
-        return { content: [{ type: "text", text: JSON.stringify(rows) }] };
+          "average_heartrate", "max_heartrate", "gap", "average_speed", "average_cadence", "icu_training_load", "icu_hr_zone_times",
+          "icu_aerobic_decoupling", "decoupling", "feel", "icu_rpe", "perceived_exertion", "paired_event_id"];
+        const rows = (data as any[]).map((a) => {
+          const row: Record<string, unknown> = Object.fromEntries(keep.filter((k) => a[k] != null).map((k) => [k, a[k]]));
+          if (a.description) row.notes = String(a.description).slice(0, 500);
+          return row;
+        });
+        return json(rows);
       },
     );
 
     this.server.tool(
       "searchActivities",
+      "Compact list of completed activities in a date range, optionally filtered by distance, duration or type.",
       {
-        oldest: z.string().describe("YYYY-MM-DD, first date to include"),
-        newest: z.string().optional().describe("YYYY-MM-DD, last date to include, default today"),
+        oldest: z.string().regex(DATE).describe("YYYY-MM-DD, first date to include"),
+        newest: z.string().regex(DATE).optional().describe("YYYY-MM-DD, last date to include, default today"),
         minKm: z.number().optional().describe("Only activities at least this long, in km"),
         minHours: z.number().optional().describe("Only activities at least this long, in hours"),
-        type: z.string().optional().describe("Substring match on type, e.g. Run, Hike, Walk, Ski, Ride"),
+        type: z.string().optional().describe("Substring match on type, e.g. Run, WeightTraining, Swim, Ride, Walk"),
       },
       async ({ oldest, newest, minKm, minHours, type }) => {
-        const q = `oldest=${encodeURIComponent(oldest)}${newest ? `&newest=${encodeURIComponent(newest)}` : ""}`;
-        const data = (await this.icu(`/athlete/${athlete}/activities?${q}`)) as any[];
+        const data = (await this.icu(`/athlete/${athlete}/activities?oldest=${oldest}&newest=${newest ?? ymd(0)}`)) as any[];
         const rows = (Array.isArray(data) ? data : [])
           .filter((a) => (!minKm || (a.distance ?? 0) >= minKm * 1000)
             && (!minHours || (a.moving_time ?? 0) >= minHours * 3600)
@@ -91,76 +116,141 @@ export class MyMCP extends McpAgent {
             type: a.type,
             name: a.name,
             km: a.distance != null ? Math.round(a.distance / 100) / 10 : null,
-            movingH: a.moving_time != null ? Math.round(a.moving_time / 360) / 10 : null,
-            elapsedH: a.elapsed_time != null ? Math.round(a.elapsed_time / 360) / 10 : null,
-            elevGain: a.total_elevation_gain != null ? Math.round(a.total_elevation_gain) : null,
-            maxAlt: a.max_altitude != null ? Math.round(a.max_altitude) : null,
+            movingMin: a.moving_time != null ? Math.round(a.moving_time / 60) : null,
+            paceMinKm: a.distance && a.moving_time ? Math.round((a.moving_time / 60 / (a.distance / 1000)) * 100) / 100 : null,
             avgHr: a.average_heartrate ?? null,
             maxHr: a.max_heartrate ?? null,
             load: a.icu_training_load ?? null,
+            feel: a.feel ?? null,
+            rpe: a.icu_rpe ?? a.perceived_exertion ?? null,
           }));
-        return { content: [{ type: "text", text: JSON.stringify({ count: rows.length, activities: rows }) }] };
+        return json({ count: rows.length, activities: rows });
       },
     );
 
     this.server.tool(
       "getWellness",
-      { days: z.number().optional().describe("Days back, default 7") },
+      "Daily wellness from Garmin: resting HR, HRV, sleep, weight, plus fitness (ctl), fatigue (atl).",
+      { days: z.number().int().min(1).max(365).optional().describe("Days back, default 7") },
       async ({ days = 7 }) => {
-        const oldest = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-        const data = await this.icu(`/athlete/${athlete}/wellness?oldest=${oldest}`);
-        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+        const data = await this.icu(`/athlete/${athlete}/wellness?oldest=${ymd(-days)}&newest=${ymd(0)}`);
+        if (!Array.isArray(data)) return json(data);
+        const keep = ["id", "restingHR", "hrv", "hrvSDNN", "sleepSecs", "sleepScore", "sleepQuality", "avgSleepingHR", "readiness",
+          "weight", "steps", "stress", "spO2", "respiration", "vo2max", "ctl", "atl", "rampRate", "comments"];
+        return json((data as any[]).map((w) => Object.fromEntries(keep.filter((k) => w[k] != null).map((k) => [k, w[k]]))));
+      },
+    );
+
+    this.server.tool(
+      "getWeeklyOverview",
+      "Per-week (Monday to Sunday, Europe/Amsterdam) totals for the last N weeks: sessions and minutes per sport, km for runs, training load, and weekly averages of resting HR, HRV and sleep. Use this for the weekly update.",
+      { weeks: z.number().int().min(1).max(26).optional().describe("Number of weeks including the current one, default 4") },
+      async ({ weeks = 4 }) => {
+        const today = ymd(0);
+        const monday = weekStart(today);
+        const start = addDays(monday, -7 * (weeks - 1));
+        const [acts, well] = await Promise.all([
+          this.icu(`/athlete/${athlete}/activities?oldest=${start}&newest=${today}`),
+          this.icu(`/athlete/${athlete}/wellness?oldest=${start}&newest=${today}`),
+        ]);
+        const out: Record<string, any> = {};
+        for (let i = 0; i < weeks; i++) {
+          const wk = addDays(start, 7 * i);
+          out[wk] = { weekStart: wk, sessions: 0, minutes: 0, load: 0, bySport: {} as Record<string, { sessions: number; minutes: number; km: number }>, rhr: [] as number[], hrv: [] as number[], sleepH: [] as number[], ctl: null as number | null };
+        }
+        for (const a of Array.isArray(acts) ? (acts as any[]) : []) {
+          const w = out[weekStart(String(a.start_date_local ?? "").slice(0, 10))];
+          if (!w) continue;
+          const min = Math.round((a.moving_time ?? a.elapsed_time ?? 0) / 60);
+          const s = (w.bySport[a.type ?? "Other"] ??= { sessions: 0, minutes: 0, km: 0 });
+          s.sessions++; s.minutes += min; s.km = Math.round((s.km + (a.distance ?? 0) / 1000) * 10) / 10;
+          w.sessions++; w.minutes += min; w.load += a.icu_training_load ?? 0;
+        }
+        for (const d of Array.isArray(well) ? (well as any[]) : []) {
+          const w = out[weekStart(String(d.id ?? ""))];
+          if (!w) continue;
+          if (d.restingHR) w.rhr.push(d.restingHR);
+          if (d.hrv) w.hrv.push(d.hrv);
+          if (d.sleepSecs) w.sleepH.push(d.sleepSecs / 3600);
+          if (d.ctl != null) w.ctl = Math.round(d.ctl * 10) / 10;
+        }
+        const avg = (a: number[]) => (a.length ? Math.round((a.reduce((p, q) => p + q, 0) / a.length) * 10) / 10 : null);
+        const rows = Object.values(out).map((w) => ({
+          weekStart: w.weekStart, sessions: w.sessions, minutes: w.minutes, load: Math.round(w.load), bySport: w.bySport,
+          avgRestingHr: avg(w.rhr), avgHrv: avg(w.hrv), avgSleepH: avg(w.sleepH), fitnessCtlEndOfWeek: w.ctl,
+        }));
+        return json({ today, weeks: rows, note: "The current week is incomplete." });
       },
     );
 
     this.server.tool(
       "listUpcomingEvents",
-      { days: z.number().optional().describe("Days ahead, default 14") },
+      "Planned workouts and other calendar items in intervals.icu, from today on. Only the next ~7 days are synced to the Garmin watch.",
+      { days: z.number().int().min(1).max(90).optional().describe("Days ahead, default 14") },
       async ({ days = 14 }) => {
-        const today = new Date().toISOString().slice(0, 10);
-        const newest = new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
-        const data = await this.icu(`/athlete/${athlete}/events?oldest=${today}&newest=${newest}`);
-        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+        const data = await this.icu(`/athlete/${athlete}/events?oldest=${ymd(0)}&newest=${ymd(days)}`);
+        if (!Array.isArray(data)) return json(data);
+        return json((data as any[]).map((e) => ({
+          id: e.id, date: String(e.start_date_local ?? "").slice(0, 10), category: e.category, type: e.type, name: e.name,
+          description: e.description ? String(e.description).slice(0, 1500) : undefined,
+          movingMin: e.moving_time ? Math.round(e.moving_time / 60) : undefined,
+        })));
       },
     );
 
     this.server.tool(
       "createWorkout",
+      `Create a planned workout in intervals.icu. It syncs to Garmin Connect and the watch when it is within the next ~7 days.
+Write the description in intervals.icu workout text: one step per line starting with "- ", blank line between blocks.
+Durations: 30s, 10m, 1h. Distances: 400mtr, 1km (m means minutes).
+Run targets: "Z2 HR", "70-80% LTHR", "5:30-5:50/km Pace", "Z3 Pace". A repeat block is a line like "5x" followed by its steps.
+Example run:
+Warmup
+- 10m Z1-Z2 HR
+
+Main set 5x
+- 3m Z4 HR
+- 2m Z1 HR
+
+Cooldown
+- 10m Z1 HR
+HR and pace targets only convert if LTHR / threshold pace are set for Run in intervals.icu.
+WeightTraining reaches the watch only as timed steps (no exercises, reps or weight), so put the exercise list in plain text lines instead.`,
       {
-        date: z.string().describe("YYYY-MM-DD"),
-        name: z.string(),
-        type: z.string().describe("Run, Ride, Swim, etc."),
-        description: z.string().describe("Structured steps, e.g. '- 10m Z2\\n- 6x800m Z4, 400m Z1 jog\\n- 10m Z2'"),
+        date: z.string().regex(DATE).describe("YYYY-MM-DD"),
+        name: z.string().min(1).max(80),
+        type: z.string().describe("Run, WeightTraining, Ride, Swim, Walk, Yoga, Workout"),
+        description: z.string().describe("Workout text, see the tool description"),
       },
       async ({ date, name, type, description }) => {
         const data = await this.icu(`/athlete/${athlete}/events`, {
           method: "POST",
           body: JSON.stringify({ start_date_local: `${date}T00:00:00`, category: "WORKOUT", type, name, description }),
         });
-        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+        return json({ id: data?.id, date, name, type, moving_time: data?.moving_time, note: "Appears on the watch after intervals.icu uploads it and the watch syncs with Garmin Connect." });
       },
     );
 
     this.server.tool(
       "updateWorkout",
+      "Change a planned workout (date, name, type or text). Only fields you pass are changed.",
       {
-        eventId: z.number().describe("Event ID from listUpcomingEvents"),
-        date: z.string().optional().describe("YYYY-MM-DD"),
+        eventId: z.number().int().describe("Event id from listUpcomingEvents"),
+        date: z.string().regex(DATE).optional().describe("YYYY-MM-DD"),
         name: z.string().optional(),
         type: z.string().optional(),
         description: z.string().optional(),
       },
       async ({ eventId, date, name, type, description }) => {
+        await this.plannedWorkout(eventId);
         const body: Record<string, unknown> = {};
         if (date) body.start_date_local = `${date}T00:00:00`;
         if (name) body.name = name;
         if (type) body.type = type;
         if (description) body.description = description;
-        const data = await this.icu(`/athlete/${athlete}/events/${eventId}`, {
-          method: "PUT",
-          body: JSON.stringify(body),
-        });
-        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+        if (!Object.keys(body).length) throw new Error("Nothing to change");
+        const data = await this.icu(`/athlete/${athlete}/events/${eventId}`, { method: "PUT", body: JSON.stringify(body) });
+        return json({ id: data?.id ?? eventId, date: String(data?.start_date_local ?? "").slice(0, 10), name: data?.name, type: data?.type });
       },
     );
 
@@ -294,154 +384,23 @@ export class MyMCP extends McpAgent {
 
     this.server.tool(
       "deleteEvent",
-      { eventId: z.number().describe("Event ID from listUpcomingEvents") },
+      "Delete a planned workout. Refuses anything that is not a planned workout (category WORKOUT).",
+      { eventId: z.number().int().describe("Event id from listUpcomingEvents") },
       async ({ eventId }) => {
-        const data = await this.icu(`/athlete/${athlete}/events/${eventId}`, { method: "DELETE" });
-        return { content: [{ type: "text", text: JSON.stringify(data) }] };
-      },
-    );
-
-    // --- research tools: lets the coach look up sources on its own ---
-    const UA = "Mozilla/5.0 (compatible; BasekampCoach/1.0)";
-    const clean = (html: string) => html
-      .replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
-      .replace(/<(br|p|div|li|h[1-6]|tr|section|article)[^>]*>/gi, "\n").replace(/<[^>]+>/g, " ")
-      .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&#x27;/g, "'")
-      .replace(/[ \t]+/g, " ").replace(/\s*\n\s*/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
-
-    this.server.tool(
-      "webSearch",
-      {
-        query: z.string().describe("Search query, e.g. 'Uphill Athlete heart rate drift test'"),
-        max: z.number().optional().describe("Max results, default 8"),
-      },
-      async ({ query, max = 8 }) => {
-        const out: { title: string; url: string; snippet: string }[] = [];
-        const tried: string[] = [];
-        const add = (title: string, url: string, snippet: string) => {
-          if (!url || out.length >= max || out.some((o) => o.url === url)) return;
-          if (/duckduckgo\.com\/y\.js|bing\.com\/aclick/.test(url)) return;
-          out.push({ title: clean(title), url, snippet: clean(snippet).slice(0, 400) });
-        };
-        const words = query.toLowerCase().replace(/[^a-z0-9æøåäöü\s.-]/g, " ").split(/\s+/).filter((w) => w.length >= 4);
-        const need = Math.max(1, Math.ceil(words.length / 2));
-        const relevant = (t: string) => { if (!words.length) return true; const l = t.toLowerCase(); return words.filter((w) => l.includes(w.replace(/^www\./, "").replace(/\.(com|org|no|net)$/, ""))).length >= need; };
-        const addR = (title: string, url: string, snippet: string) => { if (relevant(title + " " + url + " " + snippet)) add(title, url, snippet); };
-        // 1) Bing RSS (only results that match the query words)
-        try {
-          const r = await fetch("https://www.bing.com/search?format=rss&setlang=en&cc=us&mkt=en-US&count=" + Math.min(max * 3, 30) + "&q=" + encodeURIComponent(query), { headers: { "User-Agent": UA, "Accept-Language": "en,nb;q=0.8" } });
-          const x = await r.text(); tried.push("bing:" + r.status);
-          for (const it of x.match(/<item>[\s\S]*?<\/item>/g) || []) {
-            const g = (t: string) => ((it.match(new RegExp(`<${t}>([\\s\\S]*?)<\\/${t}>`)) || [])[1] || "").replace(/<!\[CDATA\[|\]\]>/g, "");
-            addR(g("title"), g("link").trim(), g("description"));
-          }
-        } catch (e) { tried.push("bing:err"); }
-        // 2) DuckDuckGo lite
-        if (out.length < 3) try {
-          const r = await fetch("https://lite.duckduckgo.com/lite/?q=" + encodeURIComponent(query), { headers: { "User-Agent": UA } });
-          const h = await r.text(); tried.push("ddg-lite:" + r.status);
-          const re = /<a[^>]+href="([^"]+)"[^>]*class=['"]result-link['"][^>]*>([\s\S]*?)<\/a>[\s\S]*?class=['"]result-snippet['"][^>]*>([\s\S]*?)<\/td>/g;
-          let m: RegExpExecArray | null;
-          while ((m = re.exec(h))) { let u = m[1]; const q = u.match(/[?&]uddg=([^&]+)/); if (q) u = decodeURIComponent(q[1]); if (u.startsWith("//")) u = "https:" + u; addR(m[2], u, m[3]); }
-        } catch (e) { tried.push("ddg-lite:err"); }
-        // 3) DuckDuckGo html
-        if (out.length < 3) try {
-          const r = await fetch("https://html.duckduckgo.com/html/?q=" + encodeURIComponent(query), { headers: { "User-Agent": UA } });
-          const h = await r.text(); tried.push("ddg-html:" + r.status);
-          const re = /<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:class="result__snippet"[^>]*>([\s\S]*?)<\/a>)?/g;
-          let m: RegExpExecArray | null;
-          while ((m = re.exec(h))) { let u = m[1]; const q = u.match(/[?&]uddg=([^&]+)/); if (q) u = decodeURIComponent(q[1]); if (u.startsWith("//")) u = "https:" + u; addR(m[2], u, m[3] || ""); }
-        } catch (e) { tried.push("ddg-html:err"); }
-        // 4) Marginalia (small independent index; often blogs/forums)
-        if (out.length < 3) try {
-          const r = await fetch("https://api.marginalia.nu/public/search/" + encodeURIComponent(query) + "?count=" + max, { headers: { "User-Agent": UA } });
-          const j = await r.json() as any; tried.push("marginalia:" + r.status);
-          for (const x of j?.results || []) addR(x.title || "", x.url || "", x.description || "");
-        } catch (e) { tried.push("marginalia:err"); }
-        return { content: [{ type: "text", text: JSON.stringify({ query, results: out, note: out.length ? undefined : "No results from " + tried.join(", ") + ". Try searchStudies, or fetchPage on a known site (e.g. https://uphillathlete.com/?s=...)." }) }] };
-      },
-    );
-
-    this.server.tool(
-      "fetchPage",
-      {
-        url: z.string().describe("Full https URL of a public web page"),
-        maxChars: z.number().optional().describe("Max characters of text to return, default 15000"),
-        raw: z.boolean().optional().describe("Return raw HTML instead of cleaned text"),
-      },
-      async ({ url, maxChars = 15000, raw: wantRaw = false }) => {
-        if (!/^https:\/\//.test(url)) throw new Error("Only https URLs");
-        // Scholarly pages often show only a cookie wall to bots: read via the open APIs instead
-        const pm = url.match(/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/) || url.match(/ncbi\.nlm\.nih\.gov\/pubmed\/(\d+)/);
-        const pmc = url.match(/(PMC\d+)/i);
-        const doi = url.match(/doi\.org\/(10\.[^?#\s]+)/i);
-        if (pm || pmc || doi) {
-          const q = pm ? `EXT_ID:${pm[1]} AND SRC:MED` : pmc ? `PMCID:${pmc[1].toUpperCase()}` : `DOI:"${decodeURIComponent(doi![1])}"`;
-          const j = await (await fetch(`https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core&pageSize=1&query=${encodeURIComponent(q)}`, { headers: { "User-Agent": UA } })).json().catch(() => null) as any;
-          const x = j?.resultList?.result?.[0];
-          let body = "", abs = x ? clean(x.abstractText || "") : "";
-          const pmcid = x?.pmcid || (pmc && pmc[1].toUpperCase());
-          if (pmcid) {
-            const xr = await fetch(`https://www.ebi.ac.uk/europepmc/webservices/rest/${pmcid}/fullTextXML`, { headers: { "User-Agent": UA } }).catch(() => null);
-            if (xr && xr.ok) { const xml = await xr.text(); const b = xml.match(/<body[\s\S]*<\/body>/); body = clean((b ? b[0] : "").replace(/<title>/g, "\n## ").replace(/<\/title>/g, "\n").replace(/<xref[^>]*>[\s\S]*?<\/xref>/g, "")); }
-          }
-          if (!abs && pm) {
-            const t = await (await fetch(`https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&rettype=abstract&retmode=text&id=${pm[1]}`, { headers: { "User-Agent": UA } })).text().catch(() => "");
-            abs = t;
-          }
-          if (abs || body) {
-            const text = (x ? `${x.title}\n${x.authorString || ""}\n${x.journalInfo?.journal?.title || ""} ${x.pubYear || ""}\n\n` : "") + "ABSTRACT\n" + abs + (body ? "\n\nFULL TEXT (open access)\n" + body : "\n\n(Full text not open access; abstract only.)");
-            return { content: [{ type: "text", text: JSON.stringify({ url, status: 200, title: x?.title || "", source: "Europe PMC / PubMed API", text: text.slice(0, maxChars), truncated: text.length > maxChars }) }] };
-          }
-        }
-        const res = await fetch(url, { headers: { "User-Agent": UA, Accept: "text/html,text/plain" }, redirect: "follow" });
-        const type = res.headers.get("content-type") || "";
-        if (!/text|html|json|xml/.test(type)) throw new Error("Not a text page: " + type);
-        const raw = await res.text();
-        const title = (raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || "";
-        const text = /html/.test(type) && !wantRaw ? clean(raw) : raw;
-        return { content: [{ type: "text", text: JSON.stringify({ url: res.url, status: res.status, title: clean(title), text: text.slice(0, maxChars), truncated: text.length > maxChars }) }] };
-      },
-    );
-
-    this.server.tool(
-      "searchStudies",
-      {
-        query: z.string().describe("PubMed search, e.g. 'polarized training recreational runners'"),
-        max: z.number().optional().describe("Max studies, default 8"),
-      },
-      async ({ query, max = 8 }) => {
-        // Europe PMC: includes PubMed, abstracts in one call, generous rate limits
-        try {
-          const r = await fetch(`https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core&pageSize=${max}&sort=RELEVANCE&query=${encodeURIComponent(query)}`, { headers: { "User-Agent": UA } });
-          const j = await r.json() as any;
-          const res: any[] = j?.resultList?.result || [];
-          if (res.length) {
-            const studies = res.map((x) => ({
-              pmid: x.pmid, doi: x.doi, title: x.title, journal: x.journalInfo?.journal?.title || x.bookOrReportDetails?.publisher, year: x.pubYear,
-              authors: (x.authorString || "").split(", ").slice(0, 3).join(", "), openAccess: x.isOpenAccess === "Y", citedBy: x.citedByCount,
-              url: x.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${x.pmid}/` : x.doi ? `https://doi.org/${x.doi}` : `https://europepmc.org/article/${x.source}/${x.id}`,
-              abstract: clean(x.abstractText || "").slice(0, 1800),
-            }));
-            return { content: [{ type: "text", text: JSON.stringify({ query, source: "Europe PMC", studies }) }] };
-          }
-        } catch (e) { /* fall back to PubMed */ }
-        const e = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils";
-        const wait = () => new Promise((r) => setTimeout(r, 400));
-        const ids = await (await fetch(`${e}/esearch.fcgi?db=pubmed&retmode=json&sort=relevance&retmax=${max}&term=${encodeURIComponent(query)}`, { headers: { "User-Agent": UA } })).json() as any;
-        const list: string[] = ids?.esearchresult?.idlist || [];
-        if (!list.length) return { content: [{ type: "text", text: JSON.stringify({ query, studies: [] }) }] };
-        await wait();
-        const sum = await (await fetch(`${e}/esummary.fcgi?db=pubmed&retmode=json&id=${list.join(",")}`, { headers: { "User-Agent": UA } })).json() as any;
-        await wait();
-        const abs = await (await fetch(`${e}/efetch.fcgi?db=pubmed&rettype=abstract&retmode=text&id=${list.join(",")}`, { headers: { "User-Agent": UA } })).text();
-        const studies = list.map((id) => { const r = sum?.result?.[id] || {}; return { pmid: id, title: r.title, journal: r.fulljournalname, year: (r.pubdate || "").slice(0, 4), authors: (r.authors || []).slice(0, 3).map((a: any) => a.name).join(", "), url: `https://pubmed.ncbi.nlm.nih.gov/${id}/` }; });
-        return { content: [{ type: "text", text: JSON.stringify({ query, source: "PubMed", studies, abstracts: abs.slice(0, 12000) }) }] };
+        const ev = await this.plannedWorkout(eventId);
+        await this.icu(`/athlete/${athlete}/events/${eventId}`, { method: "DELETE" });
+        return json({ deleted: eventId, name: ev.name, date: String(ev.start_date_local ?? "").slice(0, 10) });
       },
     );
   }
-}
 
+  // Fetches an event and checks it is a planned workout, so update/delete cannot touch other calendar items.
+  private async plannedWorkout(eventId: number) {
+    const ev = await this.icu(`/athlete/${this.env.INTERVALS_ATHLETE_ID}/events/${eventId}`);
+    if (ev?.category !== "WORKOUT") throw new Error(`Event ${eventId} is not a planned workout (category ${ev?.category})`);
+    return ev;
+  }
+}
 
 const EX_CAT = ["bench_press","calf_raise","cardio","carry","chop","core","crunch","curl","deadlift","flye","hip_raise","hip_stability","hip_swing","hyperextension","lateral_raise","leg_curl","leg_raise","lunge","olympic_lift","plank","plyo","pull_up","push_up","row","shoulder_press","shoulder_stability","shrug","sit_up","squat","total_body","triceps_extension","warm_up","run"];
 // Minimal FIT parser: returns the "set" messages (global 225) from a strength activity
@@ -482,38 +441,73 @@ function parseFitSets(buf: ArrayBuffer) {
   }
   return sets;
 }
-function loginPage(state: string, error: string) {
-  return `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Intervals.icu MCP</title>
-  <body style="font-family:system-ui;max-width:20rem;margin:4rem auto">
-  <h2>Intervals.icu MCP</h2>
-  <p style="color:#c00">${error}</p>
+
+// ---------- login page (single user, password) ----------
+
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+function loginPage(nonce: string, error: string) {
+  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Garmin coach connector</title>
+  <body style="font-family:system-ui;max-width:20rem;margin:4rem auto;padding:0 1rem">
+  <h2>Garmin coach connector</h2>
+  <p style="color:#c00">${esc(error)}</p>
   <form method="post">
-    <input type="hidden" name="state" value="${state}">
-    <input type="password" name="password" placeholder="Password" autofocus
-           style="width:100%;padding:.5rem;margin-bottom:.5rem">
-    <button style="width:100%;padding:.5rem">Authorize</button>
+    <input type="hidden" name="nonce" value="${esc(nonce)}">
+    <input type="password" name="password" placeholder="Wachtwoord" autofocus autocomplete="current-password"
+           style="width:100%;padding:.5rem;margin-bottom:.5rem;box-sizing:border-box">
+    <button style="width:100%;padding:.5rem">Verbinden</button>
   </form></body>`;
+}
+
+const PAGE_HEADERS = {
+  "content-type": "text/html;charset=utf-8",
+  "cache-control": "no-store",
+  "x-frame-options": "DENY",
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+  "referrer-policy": "no-referrer",
+};
+
+const MAX_FAILS = 5; // per IP per 15 minutes
+
+async function sameSecret(a: string, b: string) {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([crypto.subtle.digest("SHA-256", enc.encode(a)), crypto.subtle.digest("SHA-256", enc.encode(b))]);
+  return (crypto.subtle as any).timingSafeEqual(ha, hb) as boolean;
 }
 
 const defaultHandler = {
   async fetch(request: Request, env: any) {
     const url = new URL(request.url);
     if (url.pathname !== "/authorize") return new Response("Not found", { status: 404 });
-    const html = { "content-type": "text/html;charset=utf-8" };
+    const page = (nonce: string, error: string, status = 200) => new Response(loginPage(nonce, error), { status, headers: PAGE_HEADERS });
 
     if (request.method === "GET") {
+      // Validates client_id and redirect_uri against the registered client.
       const info = await env.OAUTH_PROVIDER.parseAuthRequest(request);
-      return new Response(loginPage(btoa(JSON.stringify(info)), ""), { headers: html });
+      const nonce = crypto.randomUUID();
+      await env.OAUTH_KV.put(`login:req:${nonce}`, JSON.stringify(info), { expirationTtl: 600 });
+      return page(nonce, "");
     }
+    if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
 
+    const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+    const failKey = `login:fail:${ip}`;
+    const fails = Number((await env.OAUTH_KV.get(failKey)) ?? 0);
     const body = await request.formData();
-    const state = String(body.get("state") ?? "");
-    if (String(body.get("password")) !== env.MCP_PASSWORD) {
-      return new Response(loginPage(state, "Wrong password"), { status: 401, headers: html });
+    const nonce = String(body.get("nonce") ?? "");
+    if (fails >= MAX_FAILS) return page(nonce, "Te veel pogingen. Probeer het over 15 minuten opnieuw.", 429);
+
+    const stored = nonce && /^[0-9a-f-]{36}$/.test(nonce) ? await env.OAUTH_KV.get(`login:req:${nonce}`) : null;
+    if (!stored) return page("", "Deze inlogsessie is verlopen. Start het verbinden opnieuw vanuit Claude.", 400);
+
+    if (!env.MCP_PASSWORD || !(await sameSecret(String(body.get("password") ?? ""), env.MCP_PASSWORD))) {
+      await env.OAUTH_KV.put(failKey, String(fails + 1), { expirationTtl: 900 });
+      return page(nonce, "Onjuist wachtwoord", 401);
     }
 
-    const info = JSON.parse(atob(state));
+    await env.OAUTH_KV.delete(`login:req:${nonce}`);
+    const info = JSON.parse(stored);
     const { redirectTo } = await env.OAUTH_PROVIDER.completeAuthorization({
       request: info,
       userId: "owner",

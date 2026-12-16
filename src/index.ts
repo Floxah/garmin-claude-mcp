@@ -5,6 +5,9 @@ import { McpAgent } from "agents/mcp";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
+import { activityMetrics, fitFromZip } from "./fit";
+import { GarminPersonal } from "./garmin";
+import { zoneTops } from "./zones";
 
 const BASE = "https://intervals.icu/api/v1";
 const TZ = "Europe/Amsterdam";
@@ -25,14 +28,21 @@ function weekStart(date: string) {
   return addDays(date, -dow);
 }
 
+// Zone tops as stored by intervals.icu, plus the start of each zone.
+function sportSummary(s: any) {
+  const tops: number[] = Array.isArray(s?.hr_zones) ? s.hr_zones : [];
+  return { sports: s?.types, maxHr: s?.max_hr ?? null, thresholdHr: s?.lthr ?? null, zoneTops: tops, zoneStarts: tops.map((_, i) => (i ? tops[i - 1] + 1 : null)), zoneNames: s?.hr_zone_names ?? null };
+}
+
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.1.0" });
+  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.2.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
   }
 
-  private async strengthSets(activityId: string) {
+  // The activity file as intervals.icu has it. Garmin removes undocumented fields from these partner files.
+  private async intervalsFit(activityId: string) {
     const id = encodeURIComponent(activityId);
     let buf: ArrayBuffer | null = null; const tried: string[] = [];
     for (const path of [`/activity/${id}/file`, `/activity/${id}/fit-file`]) {
@@ -45,13 +55,23 @@ export class MyMCP extends McpAgent {
         tried.push(path + ":not-fit");
       } catch (e: any) { tried.push(path + ":" + (e && e.message)); }
     }
-    if (!buf) return { content: [{ type: "text", text: JSON.stringify({ activityId, sets: [], note: "Could not get the FIT file (" + tried.join(", ") + ")" }) }] };
+    return { buf, tried };
+  }
+
+  private garmin() {
+    const key = this.env.GARMIN_PERSONAL_API_KEY?.trim();
+    return key ? new GarminPersonal(key) : null;
+  }
+
+  private async strengthSets(activityId: string) {
+    const { buf, tried } = await this.intervalsFit(activityId);
+    if (!buf) return { content: [{ type: "text" as const, text: JSON.stringify({ activityId, sets: [], note: "Could not get the FIT file (" + tried.join(", ") + ")" }) }] };
     const all = parseFitSets(buf);
     const active = all.filter((x) => x.type === "active");
     const rests = all.filter((x) => x.type === "rest" && x.secs).map((x) => x.secs as number).sort((a, b) => a - b);
     const sets = all.map((x, i) => ({ ...x, secPerRep: x.type === "active" && x.reps && x.secs ? Math.round((x.secs / x.reps) * 10) / 10 : undefined, n: i + 1 }));
     const summary = { activeSets: active.length, totalReps: active.reduce((a, x) => a + (x.reps || 0), 0), medianRestSec: rests.length ? rests[Math.floor(rests.length / 2)] : null, recorded: all.length > 0 };
-    return { content: [{ type: "text", text: JSON.stringify({ activityId, summary, sets, note: all.length ? undefined : "No sets recorded in this activity (the watch did not log sets/reps)." }) }] };
+    return { content: [{ type: "text" as const, text: JSON.stringify({ activityId, summary, sets, note: all.length ? undefined : "No sets recorded in this activity (the watch did not log sets/reps)." }) }] };
   }
   private async icu(path: string, init: RequestInit = {}) {
     const res = await fetch(`${BASE}${path}`, {
@@ -378,7 +398,85 @@ WeightTraining reaches the watch only as timed steps (no exercises, reps or weig
           streams: { columns: ["sec", "hr", "kmh", "m", "alt", "cadence", "watts", "gct_ms", "vo_mm", "step_mm", "resp_brpm"], resolution: step, data: samples },
           errors: [ivRes, stRes].filter((r) => r.status === "rejected").map((r: any) => String(r.reason)),
         };
-        return { content: [{ type: "text", text: JSON.stringify(out) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify(out) }] };
+      },
+    );
+
+    this.server.tool(
+      "getSportSettings",
+      "Max HR, threshold HR (LTHR) and heart rate zones per sport in intervals.icu. zoneStarts is the first heart rate of each zone.",
+      {},
+      async () => {
+        const data = await this.icu(`/athlete/${athlete}/sport-settings`);
+        return json((Array.isArray(data) ? data : []).map(sportSummary));
+      },
+    );
+
+    this.server.tool(
+      "updateHrZones",
+      "Change max HR, threshold HR and heart rate zones for one sport in intervals.icu (not on the watch or in Garmin Connect). Changes a setting: only use when the user asked for these exact zones. New activities use them; set applyToExisting to also recalculate past activities, which runs in the background and cannot be undone per activity.",
+      {
+        sport: z.string().optional().describe("Activity type the settings belong to, default Run"),
+        maxHr: z.number().int().min(120).max(230),
+        thresholdHr: z.number().int().min(90).max(220).optional().describe("LTHR; left as it is when omitted"),
+        zoneStarts: z.array(z.number().int().min(40).max(229)).min(3).max(7).describe("First heart rate of each zone from zone 1 up, e.g. [97,133,160,170,179]"),
+        applyToExisting: z.boolean().optional().describe("Also recalculate past activities, default false"),
+      },
+      async ({ sport = "Run", maxHr, thresholdHr, zoneStarts, applyToExisting = false }) => {
+        if (thresholdHr && thresholdHr >= maxHr) throw new Error("thresholdHr must be below maxHr");
+        const path = `/athlete/${athlete}/sport-settings/${encodeURIComponent(sport)}`;
+        const tops = zoneTops(zoneStarts, maxHr);
+        const before = await this.icu(path);
+        const body: Record<string, unknown> = { max_hr: maxHr, hr_zones: tops };
+        if (thresholdHr) body.lthr = thresholdHr;
+        if (before?.hr_zone_names?.length !== tops.length) body.hr_zone_names = tops.map((_, i) => `Z${i + 1}`);
+        await this.icu(`${path}?recalcHrZones=false`, { method: "PUT", body: JSON.stringify(body) });
+        const after = await this.icu(path);
+        const saved = after?.max_hr === maxHr && JSON.stringify(after?.hr_zones) === JSON.stringify(tops) && (!thresholdHr || after?.lthr === thresholdHr);
+        if (saved && applyToExisting) await this.icu(`${path}/apply`, { method: "PUT" });
+        return json({
+          saved, before: sportSummary(before), after: sportSummary(after), recalculatingExisting: saved && applyToExisting,
+          note: saved ? undefined : "intervals.icu did not store these values exactly. Compare before and after; nothing was recalculated.",
+        });
+      },
+    );
+
+    this.server.tool(
+      "getActivityMetrics",
+      "Garmin's own numbers for one activity: aerobic and anaerobic training effect (0-5), recovery time in hours, training load, and the result per workout step (name, time, pace, heart rate, on target or not), e.g. every stride or interval separately. Recovery time needs GARMIN_PERSONAL_API_KEY.",
+      { activityId: z.string().describe("Activity id from getRecentActivities, e.g. i204077681") },
+      async ({ activityId }) => {
+        const garmin = this.garmin();
+        const notes: string[] = [];
+        let buf: ArrayBuffer | null = null, source = "garmin original";
+        if (garmin) {
+          try {
+            const act = await this.icu(`/activity/${encodeURIComponent(activityId)}`);
+            if (/^\d+$/.test(String(act?.external_id ?? ""))) buf = await fitFromZip(await garmin.originalFile(String(act.external_id)));
+            else notes.push("No Garmin activity id on this activity.");
+          } catch (e) { notes.push(`Original file not available: ${e instanceof Error ? e.message : e}`); }
+        }
+        if (!buf) {
+          source = "intervals.icu copy";
+          const copy = await this.intervalsFit(activityId);
+          if (!copy.buf) return json({ activityId, error: `Could not get the FIT file (${copy.tried.join(", ")})`, notes });
+          buf = copy.buf;
+        }
+        const metrics = activityMetrics(buf);
+        if (metrics.recoveryTimeHours == null) notes.push(garmin ? "This file has no recovery time." : "Garmin removes recovery time from files it sends to intervals.icu. Set GARMIN_PERSONAL_API_KEY to read the original file.");
+        if (!metrics.steps.length) notes.push("No workout steps: this activity did not follow a structured workout.");
+        return json({ activityId, source, ...metrics, notes });
+      },
+    );
+
+    this.server.tool(
+      "getGarminDaily",
+      "Per day from Garmin: Body Battery (high, low, latest, charged, drained), stress, sleep stages in minutes (deep, light, REM, awake) with sleep score, and HRV status with the personal normal range. Needs GARMIN_PERSONAL_API_KEY. Training readiness and training status are not in Garmin's API.",
+      { days: z.number().int().min(1).max(90).optional().describe("Number of days including today, default 7") },
+      async ({ days = 7 }) => {
+        const garmin = this.garmin();
+        if (!garmin) return json({ configured: false, days: [], note: "Set the secret GARMIN_PERSONAL_API_KEY (Garmin Connect on the web > Settings > Personal API key) to use this." });
+        return json({ configured: true, ...(await garmin.daily(ymd(-(days - 1)), ymd(0))) });
       },
     );
 

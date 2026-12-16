@@ -8,7 +8,7 @@ Claude reads your recent activities and wellness data, designs a workout, and wr
 
 ## Why it works this way
 
-Garmin's developer API is closed to individuals. Applications are approved for companies, and the program is currently suspended to new applicants. Unofficial libraries that log in with your Garmin password exist, but Garmin has broken them before by changing its auth flow.
+Garmin's API for writing workouts is only open to companies. Unofficial libraries that log in with your Garmin password exist, but Garmin has broken them before by changing its auth flow. Since October 2026 Garmin does offer a [Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api) for reading your own data; this connector can use it for a few extra numbers, see [Extra Garmin data](#extra-garmin-data-optional).
 
 Intervals.icu has an official Garmin partnership that predates the program closing. It already syncs both directions, including pushing planned workouts to your watch. It also has a documented API with a personal key. So Claude talks to intervals.icu, and intervals.icu talks to Garmin. Your Garmin password never leaves Garmin.
 
@@ -68,6 +68,26 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `getActivityDetail` | Laps, per-km splits, aerobic drift, time above a heart rate and downsampled streams for one activity |
 | `listUpcomingEvents` | What is already on the calendar |
 | `createWorkout` | Writes a structured workout, which syncs to Garmin |
+| `getSportSettings` | Max HR, threshold HR and heart rate zones per sport |
+| `updateHrZones` | Changes those zones in intervals.icu and, if asked, recalculates past activities |
+| `getActivityMetrics` | Training effect, recovery time\*, training load and the result of every workout step |
+| `getGarminDaily`\* | Body Battery, stress, sleep stages and HRV status per day |
+
+\* Needs a Garmin Personal API key.
+
+## Extra Garmin data (optional)
+
+1. Sign in to Garmin Connect on the web and open [Settings > Personal API key](https://connect.garmin.com/app/settings/personalApiToken).
+2. Create a key and choose how long it stays valid (at most one year). Garmin shows it once.
+3. Store it as a secret: `npx wrangler secret put GARMIN_PERSONAL_API_KEY`, or in the Cloudflare dashboard under your Worker > Settings > Variables and Secrets.
+
+The key is read-only. It is only sent to `personal.connectapi.garmin.com`, and the 24-hour token made from it is kept in memory. When the key expires these tools say so and everything else keeps working.
+
+Recovery time is read from an undocumented part of the original activity file, so Garmin can change it without notice. Training readiness, training status and race predictions are not in the Personal API.
+
+## Tests
+
+`npm test` (Node 22.6 or newer) checks the FIT reader, the zone conversion and the Garmin client with made-up data.
 | `updateWorkout` | Edits an existing planned workout |
 | `deleteEvent` | Removes a planned workout |
 

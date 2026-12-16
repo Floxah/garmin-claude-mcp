@@ -31,7 +31,7 @@ function weekStart(date: string) {
 // Zone tops as stored by intervals.icu, plus the start of each zone.
 function sportSummary(s: any) {
   const tops: number[] = Array.isArray(s?.hr_zones) ? s.hr_zones : [];
-  return { sports: s?.types, maxHr: s?.max_hr ?? null, thresholdHr: s?.lthr ?? null, zoneTops: tops, zoneStarts: tops.map((_, i) => (i ? tops[i - 1] + 1 : null)), zoneNames: s?.hr_zone_names ?? null };
+  return { sports: s?.types, maxHr: s?.max_hr ?? null, thresholdHr: s?.lthr ?? null, thresholdPace: s?.threshold_pace ?? null, zoneTops: tops, zoneStarts: tops.map((_, i) => (i ? tops[i - 1] + 1 : null)), zoneNames: s?.hr_zone_names ?? null };
 }
 
 export class MyMCP extends McpAgent {
@@ -433,9 +433,14 @@ WeightTraining reaches the watch only as timed steps (no exercises, reps or weig
         await this.icu(`${path}?recalcHrZones=false`, { method: "PUT", body: JSON.stringify(body) });
         const after = await this.icu(path);
         const saved = after?.max_hr === maxHr && JSON.stringify(after?.hr_zones) === JSON.stringify(tops) && (!thresholdHr || after?.lthr === thresholdHr);
-        if (saved && applyToExisting) await this.icu(`${path}/apply`, { method: "PUT" });
+        // Unlike the other calls, /apply only knows the numeric settings id. The zones are already saved here, so report a failure instead of throwing.
+        let applyError: string | undefined;
+        if (saved && applyToExisting) {
+          try { await this.icu(`/athlete/${athlete}/sport-settings/${after.id}/apply`, { method: "PUT" }); }
+          catch (e) { applyError = e instanceof Error ? e.message : String(e); }
+        }
         return json({
-          saved, before: sportSummary(before), after: sportSummary(after), recalculatingExisting: saved && applyToExisting,
+          saved, before: sportSummary(before), after: sportSummary(after), recalculatingExisting: saved && applyToExisting && !applyError, applyError,
           note: saved ? undefined : "intervals.icu did not store these values exactly. Compare before and after; nothing was recalculated.",
         });
       },

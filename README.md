@@ -71,6 +71,8 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `getSportSettings` | Max HR, threshold HR and heart rate zones per sport |
 | `updateHrZones` | Changes those zones in intervals.icu and, if asked, recalculates past activities |
 | `getActivityMetrics` | Training effect, recovery time\*, training load and the result of every workout step |
+| `getMapTiles`, `searchPlace` | Map and address search for the sport app (PDOK, the Netherlands) |
+| `getRunRoute`, `getRoundTrip` | Running route over existing paths, or a loop of a given length (BRouter) |
 | `getGarminDaily`\* | Body Battery, stress, sleep stages and HRV status per day |
 
 \* Needs a Garmin Personal API key.
@@ -84,6 +86,10 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 The key is read-only. It is only sent to `personal.connectapi.garmin.com`, and the 24-hour token made from it is kept in memory. When the key expires these tools say so and everything else keeps working.
 
 Recovery time is read from an undocumented part of the original activity file, so Garmin can change it without notice. Training readiness, training status and race predictions are not in the Personal API.
+
+## Map and routes
+
+The route screen of the sport app gets its map and routes through this connector. No keys are needed. Coordinates of a route go to `brouter.de`, map positions and searches to PDOK; nothing else is sent. Both are free public services without a guarantee, so the app keeps working when they are down. Map: © Kadaster (CC BY 4.0). Routes: © OpenStreetMap contributors (ODbL).
 
 ## Tests
 

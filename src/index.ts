@@ -7,6 +7,7 @@ import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { activityMetrics, fitFromZip } from "./fit";
 import { GarminPersonal } from "./garmin";
+import { MAX_POINTS, MAX_TILES, mapTiles, roundTrip, route, searchPlace, type Point } from "./maps";
 import { zoneTops } from "./zones";
 
 const BASE = "https://intervals.icu/api/v1";
@@ -35,7 +36,7 @@ function sportSummary(s: any) {
 }
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.2.0" });
+  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.3.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -483,6 +484,43 @@ WeightTraining reaches the watch only as timed steps (no exercises, reps or weig
         if (!garmin) return json({ configured: false, days: [], note: "Set the secret GARMIN_PERSONAL_API_KEY (Garmin Connect on the web > Settings > Personal API key) to use this." });
         return json({ configured: true, ...(await garmin.daily(ymd(-(days - 1)), ymd(0))) });
       },
+    );
+
+    // ---------- map and routes, used by the sport app ----------
+    const lon = z.number().min(-180).max(180), lat = z.number().min(-85).max(85);
+    const point = z.object({ lon, lat });
+    const readOnly = { readOnlyHint: true, openWorldHint: true };
+
+    this.server.tool(
+      "getMapTiles",
+      "Map images (PDOK, the Netherlands only) as base64, for the map in the sport app. Not useful in a conversation.",
+      { z: z.number().int().min(6).max(19), tiles: z.array(z.object({ x: z.number().int().min(0), y: z.number().int().min(0) })).min(1).max(MAX_TILES) },
+      readOnly,
+      async ({ z: zoom, tiles }) => json({ z: zoom, tiles: await mapTiles(zoom, tiles) }),
+    );
+
+    this.server.tool(
+      "searchPlace",
+      "Find an address or place in the Netherlands and its coordinates (PDOK).",
+      { query: z.string().trim().min(2).max(100) },
+      readOnly,
+      async ({ query }) => json({ places: await searchPlace(query) }),
+    );
+
+    this.server.tool(
+      "getRunRoute",
+      "Running route over existing paths through the given points, in order. Returns one leg per pair of points: an encoded polyline (5 decimals) and meters.",
+      { points: z.array(point).min(2).max(MAX_POINTS) },
+      readOnly,
+      async ({ points }) => json(await route(points.map((p) => [p.lon, p.lat] as Point))),
+    );
+
+    this.server.tool(
+      "getRoundTrip",
+      "A running loop of about the requested length from a start point. bearing is the side it goes to in degrees (0 = north); another bearing gives another loop.",
+      { start: point, meters: z.number().min(1000).max(42200), bearing: z.number().min(0).max(360) },
+      readOnly,
+      async ({ start, meters, bearing }) => json(await roundTrip([start.lon, start.lat], meters, bearing)),
     );
 
     this.server.tool(

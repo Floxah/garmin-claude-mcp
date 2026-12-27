@@ -1,6 +1,6 @@
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { along, decode, distance, encode, length, mapTiles, middles, roundTrip, route, searchPlace, trimSpurs } from "../src/maps.ts";
+import { along, blocks, decode, distance, encode, length, mapTiles, roundTrip, route, searchPlace, trimSpurs } from "../src/maps.ts";
 
 const isOsrm = (u) => u.startsWith("https://routing.openstreetmap.de/routed-foot/");
 const lonlats = (url) => (isOsrm(url) ? new URL(url).pathname.split("/").pop().split(";").map((p) => p.split(",").map(Number)) : JSON.parse(new URL(url).searchParams.get("json")).locations.map((p) => [p.lon, p.lat]));
@@ -37,7 +37,7 @@ test("names of roads belong to the right piece of the line", async (t) => {
 test("an avoided road is left out, and so is the path beside it", async (t) => {
   const road = [[4.3, 52.08], [4.304, 52.08], [4.308, 52.08], [4.312, 52.08]], asked = [];
   t.mock.method(globalThis, "fetch", async (u) => {
-    assert.ok(!isOsrm(u)); const q = JSON.parse(new URL(u).searchParams.get("json")); asked.push(q.exclude_locations.length);
+    assert.ok(!isOsrm(u)); const q = JSON.parse(new URL(u).searchParams.get("json")); asked.push(q.exclude_polygons.length);
     const off = asked.length === 1 ? 0.00006 : 0.002; // first the cycle path 7 m beside it, then really another road
     return valhalla(legsOf(u, (a, b) => [[a[0], a[1] + off], [b[0], b[1] + off]]));
   });
@@ -47,19 +47,20 @@ test("an avoided road is left out, and so is the path beside it", async (t) => {
   assert.ok(r.meters > 1100);
 });
 
-test("crossing an avoided road is fine; points to leave out lie between crossings", () => {
+test("crossing an avoided road is fine; road blocks stand between crossings and close the whole width", () => {
   const road = [[4.3, 52.08], [4.304, 52.08], [4.308, 52.08]];
   assert.equal(along([[4.302, 52.078], [4.302, 52.082]], [road], []).length, 0);
   assert.equal(along(road, [road], []).length, 1);
   assert.equal(along([[4.3, 52.08], [4.3005, 52.08], [4.3005, 52.083]], [road], [[4.3, 52.08]]).length, 0); // the start itself
-  const m = middles(road, 50); assert.ok(m.length === 8 && m.every((p) => road.every((q) => distance(p, q) > 25)));
-  assert.equal(middles(road, 3).length, 3);
+  const m = blocks(road, 50); assert.ok(m.length === 8 && m.every((b) => b.every((p) => road.every((q) => distance(p, q) > 25))));
+  assert.ok(m.every((b) => Math.abs(distance(b[0], b[1]) - 28) < 1 && b[0][1] > 52.08 && b[1][1] < 52.08));
+  assert.equal(blocks(road, 3).length, 3);
   assert.ok(distance(decode(encode(road))[2], road[2]) < 1);
 });
 
 test("a loop that avoids a road is asked again until it does", async (t) => {
   let n = 0; const seen = [];
-  t.mock.method(globalThis, "fetch", async (u) => { n++; seen.push(JSON.parse(new URL(u).searchParams.get("json")).exclude_locations.length); return valhalla(legsOf(u, (a, b) => (n > 2 ? [[(a[0] + b[0]) / 2 + (b[1] - a[1]) * 0.5, (a[1] + b[1]) / 2 - (b[0] - a[0]) * 0.2]] : []))); });
+  t.mock.method(globalThis, "fetch", async (u) => { n++; seen.push(JSON.parse(new URL(u).searchParams.get("json")).exclude_polygons.length); return valhalla(legsOf(u, (a, b) => (n > 2 ? [[(a[0] + b[0]) / 2 + (b[1] - a[1]) * 0.5, (a[1] + b[1]) / 2 - (b[0] - a[0]) * 0.2]] : []))); });
   const first = await roundTrip([4.3, 52.08], 5000, 45, [[[4.2, 52], [4.2001, 52]]]);
   const road = decode(first.legs[1].line); n = 0; seen.length = 0;
   const r = await roundTrip([4.3, 52.08], 5000, 45, [road]);

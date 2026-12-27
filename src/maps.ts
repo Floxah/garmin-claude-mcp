@@ -14,6 +14,7 @@ let tileBase = 0; // the address that worked last
 
 export const MAX_TILES = 8;
 export const MAX_POINTS = 25;
+const MAX_BLOCKS = 45; // keeps the address of the request under 8 KB
 const MAX_STRAIGHT_KM = 60;
 
 const rad = (d: number) => (d * Math.PI) / 180;
@@ -115,11 +116,11 @@ export function decode(text: string, precision = 5): Point[] {
   return out;
 }
 
-async function valhalla(points: Point[], maxOff: number, timeoutMs: number, exclude: Point[] = []): Promise<Found> {
+async function valhalla(points: Point[], maxOff: number, timeoutMs: number, exclude: Point[][] = []): Promise<Found> {
   await turn("valhalla");
   const loc = (p: Point) => ({ lat: Number(p[1].toFixed(6)), lon: Number(p[0].toFixed(6)) });
   const q: any = { locations: points.map(loc), costing: "pedestrian", directions_type: "maneuvers", units: "kilometers" };
-  if (exclude.length) q.exclude_locations = exclude.slice(0, 50).map(loc);
+  if (exclude.length) q.exclude_polygons = exclude.slice(0, MAX_BLOCKS).map((b) => b.map((p) => p.map((v) => Number(v.toFixed(5)))));
   const r = await fetch(`${VALHALLA}?json=${encodeURIComponent(JSON.stringify(q))}`, { headers: AGENT, signal: AbortSignal.timeout(timeoutMs) });
   const d: any = await r.json().catch(() => null), parts = d?.trip?.legs;
   if (r.status === 400 && (d?.error_code === 442 || d?.error_code === 171)) throw new Error(NO_PATH);
@@ -136,7 +137,7 @@ async function valhalla(points: Point[], maxOff: number, timeoutMs: number, excl
 }
 
 /** Without roads to avoid the fast service first; the other one only when the first is down. */
-async function find(points: Point[], maxOff: number, until: number, exclude: Point[] = []): Promise<Found> {
+async function find(points: Point[], maxOff: number, until: number, exclude: Point[][] = []): Promise<Found> {
   const left = () => Math.max(1000, Math.min(9_000, until - Date.now()));
   const clean = (e: unknown) => (/No path|not available/.test(String(e)) ? e : new Error("Route service is not available (timeout)"));
   if (exclude.length) return valhalla(points, maxOff, left(), exclude).catch((e) => { throw clean(e); });
@@ -144,13 +145,20 @@ async function find(points: Point[], maxOff: number, until: number, exclude: Poi
   catch (e) { if (/No path/.test(String(e))) throw e; return valhalla(points, maxOff, left()).catch((x) => { throw clean(x); }); }
 }
 
-/** Points in the middle of the pieces of a line, never on a crossing, so that only this road is left out. */
-export function middles(line: Point[], max: number): Point[] {
-  const out: Point[] = [];
+/**
+ * Road blocks: narrow triangles straight across the road, 14 m to both sides, so that the cycle path and the pavement beside it are closed too.
+ * They stand in the middle of the pieces of the line and not on a crossing, so the road can still be crossed.
+ */
+export function blocks(line: Point[], max: number): Point[][] {
+  const out: Point[][] = [], kx = 111320 * Math.cos(rad(line[0][1])), ky = 110574;
   for (let i = 1; i < line.length; i++) {
-    const d = distance(line[i - 1], line[i]); if (d < 6) continue;
-    const n = Math.max(1, Math.round(d / 70));
-    for (let k = 0; k < n; k++) { const t = (k + 0.5) / n; out.push([line[i - 1][0] + t * (line[i][0] - line[i - 1][0]), line[i - 1][1] + t * (line[i][1] - line[i - 1][1])]); }
+    const [a, b] = [line[i - 1], line[i]], d = distance(a, b); if (d < 6) continue;
+    const ux = ((b[0] - a[0]) * kx) / d, uy = ((b[1] - a[1]) * ky) / d, n = Math.max(1, Math.round(d / 70));
+    for (let k = 0; k < n; k++) {
+      const t = (k + 0.5) / n, x = a[0] + t * (b[0] - a[0]), y = a[1] + t * (b[1] - a[1]);
+      const at = (side: number, on: number): Point => [x + (-uy * side + ux * on) / kx, y + (ux * side + uy * on) / ky];
+      out.push([at(14, 0), at(-14, -1.5), at(-14, 1.5)]);
+    }
   }
   return out.length <= max ? out : Array.from({ length: max }, (_, i) => out[Math.floor(((i + 0.5) * out.length) / max)]);
 }
@@ -182,14 +190,14 @@ const total = (l: Leg[]) => l.reduce((n, x) => n + x.meters, 0);
 /** avoid: lines of roads that the route should not follow. avoided is false when that did not work out completely. */
 export async function route(points: Point[], avoid: Point[][] = []) {
   if (length(points) > MAX_STRAIGHT_KM * 1000) throw new Error(`Points are too far apart (more than ${MAX_STRAIGHT_KM} km)`);
-  const until = Date.now() + 22_000, exclude = avoid.flatMap((a) => middles(a, Math.floor(34 / avoid.length)));
+  const until = Date.now() + 22_000, exclude = avoid.flatMap((a) => blocks(a, Math.max(2, Math.floor(30 / avoid.length))));
   let best: Found | null = null, bestM = Infinity;
   for (let i = 0; i < 3 && (!i || Date.now() < until - 4000); i++) {
     let f: Found; try { f = await find(points, 300, until, exclude); } catch (e) { if (best) break; throw e; }
     const runs = avoid.length ? along(f.line, avoid, points) : [], m = runs.reduce((n, x) => n + length(x), 0);
     if (m < bestM) { best = f; bestM = m; }
     if (!runs.length) break;
-    exclude.push(...runs.flatMap((x) => middles(x, 6))); // a path beside the road: leave that out as well
+    exclude.push(...runs.flatMap((x) => blocks(x, 6))); // a path beside the road: leave that out as well
   }
   const l = legs(best!);
   return { legs: l, meters: total(l), avoided: !bestM };
@@ -213,7 +221,7 @@ const move = ([lon, lat]: Point, bearing: number, m: number): Point => [lon + (m
 
 /** A loop of about the requested length. bearing: the side it goes to (0 = north). Another bearing gives another loop. */
 export async function roundTrip(start: Point, meters: number, bearing: number, avoid: Point[][] = []) {
-  const until = Date.now() + 24_000, exclude = avoid.flatMap((a) => middles(a, Math.floor(34 / avoid.length)));
+  const until = Date.now() + 24_000, exclude = avoid.flatMap((a) => blocks(a, Math.max(2, Math.floor(30 / avoid.length))));
   let best: { f: Found; score: number; bad: number; bearing: number } | null = null, last: unknown = null;
   let dir = bearing, radius = meters / (2 * Math.PI) / 1.25; // roads are about a quarter longer than the circle
   for (let i = 0; i < 7 && (!i || Date.now() < until - 4000); i++) {
@@ -224,7 +232,7 @@ export async function roundTrip(start: Point, meters: number, bearing: number, a
       const runs = avoid.length ? along(f.line, avoid, [start]) : [], bad = runs.reduce((n, x) => n + length(x), 0), off = Math.abs(m - meters) / meters;
       if (!best || off + bad / 100 < best.score) best = { f, score: off + bad / 100, bad, bearing: dir };
       if (off <= 0.06 && !bad) break;
-      exclude.push(...runs.flatMap((x) => middles(x, 5)));
+      exclude.push(...runs.flatMap((x) => blocks(x, 5)));
       if (off > 0.06) radius *= Math.min(1.8, Math.max(0.5, meters / Math.max(m, 1)));
     } catch (e) {
       last = e;

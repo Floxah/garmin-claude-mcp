@@ -7,7 +7,7 @@ import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { activityMetrics, fitFromZip } from "./fit";
 import { GarminPersonal } from "./garmin";
-import { decode, MAX_POINTS, MAX_TILES, mapTiles, roundTrip, route, searchPlace, type Point } from "./maps";
+import { decode, MAX_POINTS, MAX_TILES, mapTiles, roundTrip, route, searchPlace, townAt, type Point } from "./maps";
 import { zoneTops } from "./zones";
 
 const BASE = "https://intervals.icu/api/v1";
@@ -36,7 +36,7 @@ function sportSummary(s: any) {
 }
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.4.1" });
+  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.5.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -503,10 +503,10 @@ WeightTraining reaches the watch only as timed steps (no exercises, reps or weig
 
     this.server.tool(
       "searchPlace",
-      "Find an address or place in the Netherlands and its coordinates (PDOK).",
-      { query: z.string().trim().min(2).max(100) },
+      "Find an address or place in the Netherlands and its coordinates (PDOK). With at instead of query: the town at that point.",
+      { query: z.string().trim().min(2).max(100).optional(), at: point.optional() },
       readOnly,
-      async ({ query }) => json({ places: await searchPlace(query) }),
+      async ({ query, at }) => json({ places: query ? await searchPlace(query) : [], town: at ? await townAt([at.lon, at.lat]) : null }),
     );
 
     this.server.tool(
@@ -520,9 +520,9 @@ WeightTraining reaches the watch only as timed steps (no exercises, reps or weig
     this.server.tool(
       "getRoundTrip",
       "A running loop of about the requested length from a start point. bearing is the side it goes to in degrees (0 = north); another bearing gives another loop.",
-      { start: point, meters: z.number().min(1000).max(42200), bearing: z.number().min(0).max(360), avoid },
+      { start: point, meters: z.number().min(1000).max(42200), bearing: z.number().min(0).max(360), avoid, via: z.array(point).max(3).optional().describe("Places the loop should pass; bearing then only chooses the side") },
       readOnly,
-      async ({ start, meters, bearing, avoid: a }) => json(await roundTrip([start.lon, start.lat], meters, bearing, lines(a))),
+      async ({ start, meters, bearing, avoid: a, via }) => json(await roundTrip([start.lon, start.lat], meters, bearing, lines(a), (via ?? []).map((p) => [p.lon, p.lat] as Point))),
     );
 
     this.server.tool(

@@ -1,6 +1,6 @@
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { along, blocks, decode, distance, encode, length, mapTiles, roundTrip, route, searchPlace, trimSpurs } from "../src/maps.ts";
+import { along, blocks, decode, distance, encode, length, mapTiles, roundTrip, route, searchPlace, shape, townAt, trimSpurs } from "../src/maps.ts";
 
 const isOsrm = (u) => u.startsWith("https://routing.openstreetmap.de/routed-foot/");
 const lonlats = (url) => (isOsrm(url) ? new URL(url).pathname.split("/").pop().split(";").map((p) => p.split(",").map(Number)) : JSON.parse(new URL(url).searchParams.get("json")).locations.map((p) => [p.lon, p.lat]));
@@ -10,7 +10,7 @@ const enc6 = (c) => encode(c.map((p) => [p[0] * 10, p[1] * 10]));
 const valhalla = (parts, name = "Kade") => Response.json({ trip: { status: 0, legs: parts.map((c) => ({ shape: enc6(c), maneuvers: [{ street_names: [name], begin_shape_index: 0, end_shape_index: c.length - 1 }, { begin_shape_index: c.length - 1, end_shape_index: c.length - 1 }] })) } });
 // the wait of one second between requests is tested apart; here the clock of the wait runs at once
 const realTimeout = globalThis.setTimeout;
-beforeEach(() => { globalThis.setTimeout = (f, ms, ...a) => realTimeout(f, ms > 900 && ms < 7000 ? 0 : ms, ...a); });
+beforeEach(() => { globalThis.setTimeout = (f, ms, ...a) => realTimeout(f, ms > 900 && ms <= 7000 ? 0 : ms, ...a); });
 // a made-up road network: straight lines with a point every ~50 m
 const roads = (pts) => pts.flatMap((p, i) => { if (!i) return [[...p, 1]]; const a = pts[i - 1], n = Math.max(1, Math.round(distance(a, p) / 50)); return Array.from({ length: n }, (_, k) => [a[0] + ((p[0] - a[0]) * (k + 1)) / n, a[1] + ((p[1] - a[1]) * (k + 1)) / n, 1]); });
 
@@ -85,6 +85,8 @@ test("route errors: no path is not the same as a broken service", async (t) => {
   await assert.rejects(route([[4, 52], [4.01, 52]]), /No path/);
   m.mock.mockImplementation(async () => new Response("busy", { status: 503 }));
   await assert.rejects(route([[4, 52], [4.01, 52]]), /not available \(503\)/);
+  m.mock.mockImplementation(async () => new Response("slow down", { status: 429 }));
+  await assert.rejects(route([[4, 52], [4.01, 52]]), /busy \(429\)/);
   m.mock.mockImplementation(async () => { throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); });
   await assert.rejects(route([[4, 52], [4.01, 52]]), /not available/);
 });
@@ -117,7 +119,7 @@ test("round trip tries another side when there is only sea", async (t) => {
   t.mock.restoreAll(); n = 0;
   t.mock.method(globalThis, "fetch", async () => { n++; return new Response("busy", { status: 503 }); });
   await assert.rejects(roundTrip([4.27, 52.11], 5000, 300), /not available/);
-  assert.equal(n, 2); // both services once: a service that is down is not called again and again
+  assert.equal(n, 4); // both services, each with one second try: a service that is down is not called again and again
 });
 
 test("tiles: image, no map there, and broken are told apart", async (t) => {
@@ -139,4 +141,32 @@ test("address search", async (t) => {
   t.mock.method(globalThis, "fetch", async (u) => { assert.equal(new URL(u).searchParams.get("q"), "Plein & 1"); return Response.json({ response: { docs: [{ weergavenaam: "Plein 1, Den Haag", centroide_ll: "POINT(4.3156 52.0802)" }, { weergavenaam: "stuk" }] } }); });
   assert.deepEqual(await searchPlace("Plein & 1"), [{ name: "Plein 1, Den Haag", lon: 4.3156, lat: 52.0802 }]);
   assert.ok(length([[4, 52], [4, 52]]) === 0);
+});
+
+test("too many requests: waits and tries again, then the spare service", async (t) => {
+  let n = 0; const used = [];
+  t.mock.method(globalThis, "fetch", async (u) => { used.push(isOsrm(u)); return n++ ? osrm(legsOf(u)) : new Response("", { status: 429, headers: { "retry-after": "2" } }); });
+  assert.equal((await route([[4.3, 52.08], [4.31, 52.08]])).legs.length, 1);
+  assert.deepEqual(used, [true, true]);
+});
+
+test("a loop past a place goes through it and keeps its length", async (t) => {
+  t.mock.method(globalThis, "fetch", async (u) => osrm(legsOf(u)));
+  const via = [4.32, 52.085], start = [4.3, 52.08];
+  for (const side of [90, 270]) {
+    const r = await roundTrip(start, 6000, side, [], [via]);
+    assert.ok(r.points.some((p) => distance(p, via) < 5)); assert.ok(Math.abs(r.meters - 6000) < 500, String(r.meters));
+  }
+  const far = await roundTrip(start, 3000, 90, [], [[4.36, 52.08]]); // 4 km away: longer than asked, but it does get there
+  assert.ok(far.points.some((p) => distance(p, [4.36, 52.08]) < 5) && far.meters > 8000);
+  const l = shape(start, 90, 900, [via]), q = shape(start, 270, 900, [via]);
+  assert.deepEqual(l.pts[l.keep[0]], via); assert.notDeepEqual(l.pts, q.pts);
+  assert.equal(shape(start, 90, 900, [via, [4.31, 52.09]]).keep.length, 2);
+});
+
+test("town at a point, with its everyday name", async (t) => {
+  t.mock.method(globalThis, "fetch", async (u) => { assert.ok(u.includes("/reverse?lat=52.08190&lon=4.29347&type=woonplaats")); return Response.json({ response: { docs: [{ woonplaatsnaam: "'s-Gravenhage" }] } }); });
+  assert.equal(await townAt([4.29347, 52.0819]), "Den Haag");
+  t.mock.restoreAll(); t.mock.method(globalThis, "fetch", async () => Response.json({ response: { docs: [] } }));
+  assert.equal(await townAt([121.5, 25]), null);
 });

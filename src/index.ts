@@ -7,7 +7,7 @@ import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { activityMetrics, fitFromZip } from "./fit";
 import { GarminPersonal } from "./garmin";
-import { MAX_POINTS, MAX_TILES, mapTiles, roundTrip, route, searchPlace, type Point } from "./maps";
+import { decode, MAX_POINTS, MAX_TILES, mapTiles, roundTrip, route, searchPlace, type Point } from "./maps";
 import { zoneTops } from "./zones";
 
 const BASE = "https://intervals.icu/api/v1";
@@ -36,7 +36,7 @@ function sportSummary(s: any) {
 }
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.3.1" });
+  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.4.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -489,6 +489,8 @@ WeightTraining reaches the watch only as timed steps (no exercises, reps or weig
     // ---------- map and routes, used by the sport app ----------
     const lon = z.number().min(-180).max(180), lat = z.number().min(-85).max(85);
     const point = z.object({ lon, lat });
+    const avoid = z.array(z.string().min(2).max(6000)).max(12).optional().describe("Roads not to follow, each as an encoded polyline (5 decimals)");
+    const lines = (a?: string[]) => (a ?? []).map((t) => decode(t)).filter((l) => l.length > 1);
     const readOnly = { readOnlyHint: true, openWorldHint: true };
 
     this.server.tool(
@@ -509,18 +511,18 @@ WeightTraining reaches the watch only as timed steps (no exercises, reps or weig
 
     this.server.tool(
       "getRunRoute",
-      "Running route over existing paths through the given points, in order. Returns one leg per pair of points: an encoded polyline (5 decimals) and meters.",
-      { points: z.array(point).min(2).max(MAX_POINTS) },
+      "Running route over existing paths through the given points, in order. Returns one leg per pair of points: an encoded polyline (5 decimals), meters, and the roads with the index where each starts.",
+      { points: z.array(point).min(2).max(MAX_POINTS), avoid },
       readOnly,
-      async ({ points }) => json(await route(points.map((p) => [p.lon, p.lat] as Point))),
+      async ({ points, avoid: a }) => json(await route(points.map((p) => [p.lon, p.lat] as Point), lines(a))),
     );
 
     this.server.tool(
       "getRoundTrip",
       "A running loop of about the requested length from a start point. bearing is the side it goes to in degrees (0 = north); another bearing gives another loop.",
-      { start: point, meters: z.number().min(1000).max(42200), bearing: z.number().min(0).max(360) },
+      { start: point, meters: z.number().min(1000).max(42200), bearing: z.number().min(0).max(360), avoid },
       readOnly,
-      async ({ start, meters, bearing }) => json(await roundTrip([start.lon, start.lat], meters, bearing)),
+      async ({ start, meters, bearing, avoid: a }) => json(await roundTrip([start.lon, start.lat], meters, bearing, lines(a))),
     );
 
     this.server.tool(

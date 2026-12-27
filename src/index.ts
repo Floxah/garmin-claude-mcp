@@ -36,7 +36,7 @@ function sportSummary(s: any) {
 }
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.3.0" });
+  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.3.1" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;

@@ -1,10 +1,11 @@
-// Map tiles, address search (PDOK, the Netherlands) and running routes over real paths (BRouter, OpenStreetMap data).
+// Map tiles, address search (PDOK, the Netherlands) and running routes over real paths (OSRM at FOSSGIS, BRouter as a spare; OpenStreetMap data).
 // The sport app cannot reach these sites itself, so it asks this connector. No keys needed; only fixed hosts are called.
 
 export type Point = [number, number]; // [lon, lat]
 export type Leg = { line: string; meters: number };
 
 const AGENT = { "User-Agent": "garmin-claude-mcp (personal use)" };
+const OSRM = "https://routing.openstreetmap.de/routed-foot/route/v1/foot"; // usage policy: at most one request per second
 const BROUTER = "https://brouter.de/brouter";
 const PROFILE = "hiking-mountain"; // foot profile: footpaths and cycleways, no motorways
 // The first address is the one PDOK lists now, the second the one it used before.
@@ -81,6 +82,45 @@ async function brouter(points: Point[], timeoutMs = 15_000): Promise<{ line: Poi
   return { line: line.map((c: number[]) => [c[0], c[1]] as Point), ascent: Math.max(0, Number(f.properties?.["filtered ascend"]) || 0) };
 }
 
+type Found = { line: Point[]; at: number[]; ascent: number };
+
+let nextOsrm = 0;
+/** Waits for its turn, so that this connector stays within one request per second. */
+async function turn() {
+  const now = Date.now(), at = Math.max(now, nextOsrm); nextOsrm = at + 1050;
+  if (at > now) await new Promise((r) => setTimeout(r, at - now));
+}
+
+async function osrm(points: Point[], maxOff: number, timeoutMs: number): Promise<Found> {
+  await turn();
+  const u = `${OSRM}/${points.map((p) => p.map((v) => v.toFixed(6)).join(",")).join(";")}?overview=false&steps=true&geometries=geojson&continue_straight=false`;
+  const r = await fetch(u, { headers: AGENT, signal: AbortSignal.timeout(timeoutMs) });
+  const d: any = await r.json().catch(() => null);
+  if (d?.code === "NoRoute" || d?.code === "NoSegment") throw new Error("No path found between these points");
+  const parts = d?.routes?.[0]?.legs;
+  if (!r.ok || d?.code !== "Ok" || !Array.isArray(parts) || parts.length !== points.length - 1) throw new Error(`Route service is not available (${r.status})`);
+  // a point in the sea or in the middle of a lake is pulled to a path far away: that is not what was asked
+  if ((d.waypoints ?? []).some((w: any) => Number(w?.distance) > maxOff)) throw new Error("No path found between these points");
+  const line: Point[] = [], at = [0];
+  for (const leg of parts) {
+    for (const step of leg.steps ?? []) for (const c of step.geometry?.coordinates ?? []) { const q = line[line.length - 1]; if (!q || q[0] !== c[0] || q[1] !== c[1]) line.push([c[0], c[1]]); }
+    at.push(Math.max(0, line.length - 1));
+  }
+  if (line.length < 2) throw new Error("No path found between these points");
+  return { line, at, ascent: 0 }; // OSRM knows no heights
+}
+
+/** The fast service first, the spare one only when the first is down. */
+async function find(points: Point[], maxOff: number, until: number): Promise<Found> {
+  const left = () => Math.max(1000, until - Date.now());
+  try { return await osrm(points, maxOff, Math.min(8_000, left())); }
+  catch (e) {
+    if (/No path/.test(String(e))) throw e;
+    try { const r = await brouter(points, Math.min(12_000, left())); return { ...r, at: split(r.line, points) }; }
+    catch (e2) { throw /No path|not available/.test(String(e2)) ? e2 : new Error("Route service is not available (timeout)"); }
+  }
+}
+
 /** Index on the line of every point, in order. */
 export function split(line: Point[], points: Point[]): number[] {
   const at = [0];
@@ -104,8 +144,8 @@ function legs(line: Point[], at: number[]): Leg[] {
 export async function route(points: Point[]) {
   const straight = length(points);
   if (straight > MAX_STRAIGHT_KM * 1000) throw new Error(`Points are too far apart (more than ${MAX_STRAIGHT_KM} km)`);
-  const { line, ascent } = await brouter(points);
-  const l = legs(line, split(line, points));
+  const { line, at, ascent } = await find(points, 300, Date.now() + 22_000);
+  const l = legs(line, at);
   return { legs: l, meters: l.reduce((n, x) => n + x.meters, 0), ascent: Math.round(ascent) };
 }
 
@@ -134,8 +174,8 @@ export async function roundTrip(start: Point, meters: number, bearing: number) {
     const centre = move(start, dir, radius);
     const pts: Point[] = [start, ...[90, 180, 270].map((a) => move(centre, dir + 180 + a, radius)), start];
     try {
-      const r = await brouter(pts, Math.min(12_000, until - Date.now()));
-      const t = trimSpurs(r.line, split(r.line, pts)), m = length(t.line);
+      const r = await find(pts, 600, until);
+      const t = trimSpurs(r.line, r.at), m = length(t.line);
       if (!best || Math.abs(m - meters) < Math.abs(best.m - meters)) best = { ...t, ascent: r.ascent, m, bearing: dir };
       if (Math.abs(m - meters) <= meters * 0.06) break;
       radius *= Math.min(1.8, Math.max(0.5, meters / Math.max(m, 1)));

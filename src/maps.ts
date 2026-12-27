@@ -58,6 +58,15 @@ export async function mapTiles(z: number, tiles: { x: number; y: number }[]) {
   }));
 }
 
+/** The town at a point, by its everyday name. Null outside the Netherlands. */
+export async function townAt([lon, lat]: Point): Promise<string | null> {
+  const u = `https://api.pdok.nl/bzk/locatieserver/search/v3_1/reverse?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&type=woonplaats&rows=1&fl=woonplaatsnaam,type`;
+  const r = await fetch(u, { headers: AGENT, signal: AbortSignal.timeout(12_000) });
+  if (!r.ok) throw new Error(`Address search is not available (${r.status})`);
+  const n = ((await r.json()) as any)?.response?.docs?.[0]?.woonplaatsnaam;
+  return typeof n === "string" && n ? ({ "'s-Gravenhage": "Den Haag", "'s-Hertogenbosch": "Den Bosch" }[n] ?? n.slice(0, 60)) : null;
+}
+
 export async function searchPlace(query: string) {
   const u = new URL("https://api.pdok.nl/bzk/locatieserver/search/v3_1/free");
   u.search = new URLSearchParams({ q: query, rows: "6", fl: "weergavenaam,centroide_ll,type" }).toString();
@@ -78,8 +87,23 @@ const next: Record<string, number> = {};
 /** Waits for its turn, so that this connector stays within one request per second for each service. */
 async function turn(service: string) {
   const now = Date.now(), at = Math.max(now, next[service] ?? 0); next[service] = at + 1050;
-  if (at > now) await new Promise((r) => setTimeout(r, at - now));
+  if (at > now) await sleep(at - now);
 }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** One request, and once more after a pause when the service says it is too busy. */
+async function ask(service: string, url: string, timeoutMs: number): Promise<Response> {
+  const until = Date.now() + timeoutMs;
+  for (let i = 0; ; i++) {
+    await turn(service);
+    const r = await fetch(url, { headers: AGENT, signal: AbortSignal.timeout(Math.max(1000, until - Date.now())) });
+    if (![429, 502, 503, 504].includes(r.status) || i) return r;
+    const wait = Math.min(6000, Math.max(1500, 1000 * (Number(r.headers.get("retry-after")) || 0)));
+    if (Date.now() + wait + 1500 > until) return r;
+    await r.body?.cancel(); await sleep(wait);
+  }
+}
+const unavailable = (status: number) => new Error(status === 429 ? "Route service is busy (429)" : `Route service is not available (${status})`);
 
 /** Joins pieces of road into one line without double points. */
 function joiner() {
@@ -94,13 +118,12 @@ function joiner() {
 }
 
 async function osrm(points: Point[], maxOff: number, timeoutMs: number): Promise<Found> {
-  await turn("osrm");
   const u = `${OSRM}/${points.map((p) => p.map((v) => v.toFixed(6)).join(",")).join(";")}?overview=false&steps=true&geometries=geojson&continue_straight=false`;
-  const r = await fetch(u, { headers: AGENT, signal: AbortSignal.timeout(timeoutMs) });
+  const r = await ask("osrm", u, timeoutMs);
   const d: any = await r.json().catch(() => null);
   if (d?.code === "NoRoute" || d?.code === "NoSegment") throw new Error(NO_PATH);
   const parts = d?.routes?.[0]?.legs;
-  if (!r.ok || d?.code !== "Ok" || !Array.isArray(parts) || parts.length !== points.length - 1) throw new Error(`Route service is not available (${r.status})`);
+  if (!r.ok || d?.code !== "Ok" || !Array.isArray(parts) || parts.length !== points.length - 1) throw unavailable(r.status);
   // a point in the sea or in the middle of a lake is pulled to a path far away: that is not what was asked
   if ((d.waypoints ?? []).some((w: any) => Number(w?.distance) > maxOff)) throw new Error(NO_PATH);
   const j = joiner();
@@ -117,14 +140,13 @@ export function decode(text: string, precision = 5): Point[] {
 }
 
 async function valhalla(points: Point[], maxOff: number, timeoutMs: number, exclude: Point[][] = []): Promise<Found> {
-  await turn("valhalla");
   const loc = (p: Point) => ({ lat: Number(p[1].toFixed(6)), lon: Number(p[0].toFixed(6)) });
   const q: any = { locations: points.map(loc), costing: "pedestrian", directions_type: "maneuvers", units: "kilometers" };
   if (exclude.length) q.exclude_polygons = exclude.slice(0, MAX_BLOCKS).map((b) => b.map((p) => p.map((v) => Number(v.toFixed(5)))));
-  const r = await fetch(`${VALHALLA}?json=${encodeURIComponent(JSON.stringify(q))}`, { headers: AGENT, signal: AbortSignal.timeout(timeoutMs) });
+  const r = await ask("valhalla", `${VALHALLA}?json=${encodeURIComponent(JSON.stringify(q))}`, timeoutMs);
   const d: any = await r.json().catch(() => null), parts = d?.trip?.legs;
   if (r.status === 400 && (d?.error_code === 442 || d?.error_code === 171)) throw new Error(NO_PATH);
-  if (!r.ok || !Array.isArray(parts) || parts.length !== points.length - 1) throw new Error(`Route service is not available (${r.status})`);
+  if (!r.ok || !Array.isArray(parts) || parts.length !== points.length - 1) throw unavailable(r.status);
   const j = joiner();
   parts.forEach((leg: any, i: number) => {
     const c = decode(leg.shape, 6);
@@ -139,7 +161,7 @@ async function valhalla(points: Point[], maxOff: number, timeoutMs: number, excl
 /** Without roads to avoid the fast service first; the other one only when the first is down. */
 async function find(points: Point[], maxOff: number, until: number, exclude: Point[][] = []): Promise<Found> {
   const left = () => Math.max(1000, Math.min(9_000, until - Date.now()));
-  const clean = (e: unknown) => (/No path|not available/.test(String(e)) ? e : new Error("Route service is not available (timeout)"));
+  const clean = (e: unknown) => (/No path|not available|busy/.test(String(e)) ? e : new Error("Route service is not available (timeout)"));
   if (exclude.length) return valhalla(points, maxOff, left(), exclude).catch((e) => { throw clean(e); });
   try { return await osrm(points, maxOff, left()); }
   catch (e) { if (/No path/.test(String(e))) throw e; return valhalla(points, maxOff, left()).catch((x) => { throw clean(x); }); }
@@ -204,10 +226,11 @@ export async function route(points: Point[], avoid: Point[][] = []) {
 }
 
 /** Removes the part where the route goes into a side street to reach a point and comes back the same way. */
-export function trimSpurs(f: Found): Found {
+export function trimSpurs(f: Found, keep: number[] = []): Found {
   const same = (a: Point, b: Point) => Math.abs(a[0] - b[0]) < 1e-6 && Math.abs(a[1] - b[1]) < 1e-6;
   let L = f.line.slice(), N = f.names.slice(); const A = f.at.slice();
   for (let i = 1; i < A.length - 1; i++) {
+    if (keep.includes(i)) continue; // a place the runner asked for, also at the end of a dead end
     let k = 0;
     while (A[i] - k - 1 > A[i - 1] && A[i] + k + 1 < A[i + 1] && same(L[A[i] - k - 1], L[A[i] + k + 1])) k++;
     if (!k) continue;
@@ -219,25 +242,41 @@ export function trimSpurs(f: Found): Found {
 
 const move = ([lon, lat]: Point, bearing: number, m: number): Point => [lon + (m * Math.sin(rad(bearing))) / (111320 * Math.cos(rad(lat))), lat + (m * Math.cos(rad(bearing))) / 110574];
 
+/**
+ * Points of a loop. Without via: a circle on the side of the bearing. With via: a circle through the start and the middle of those places,
+ * on the left or the right of them depending on the bearing. keep: which points are the places themselves.
+ */
+export function shape(start: Point, dir: number, radius: number, via: Point[]): { pts: Point[]; keep: number[]; tight: boolean } {
+  if (!via.length) { const c = move(start, dir, radius); return { pts: [start, ...[90, 180, 270].map((a) => move(c, dir + 180 + a, radius)), start], keep: [], tight: false }; }
+  const kx = 111320 * Math.cos(rad(start[1])), ky = 110574, xy = (p: Point) => [(p[0] - start[0]) * kx, (p[1] - start[1]) * ky];
+  const v = via.map(xy), m = [v.reduce((n, p) => n + p[0], 0) / v.length, v.reduce((n, p) => n + p[1], 0) / v.length], d = Math.max(1, Math.hypot(m[0], m[1]));
+  const R = Math.max(radius, (d / 2) * 1.05), h = Math.sqrt(R * R - (d * d) / 4), side = dir % 360 < 180 ? 1 : -1;
+  const c = [m[0] / 2 - (m[1] / d) * h * side, m[1] / 2 + (m[0] / d) * h * side], a0 = Math.atan2(-c[1], -c[0]);
+  const turnTo = (x: number, y: number) => (((Math.atan2(y - c[1], x - c[0]) - a0) * side * 180) / Math.PI + 720) % 360;
+  const all = v.map((p, i) => ({ a: turnTo(p[0], p[1]), p: via[i], via: true }));
+  for (const a of [90, 180, 270]) if (all.every((q) => !q.via || Math.abs(q.a - a) > 50)) { const t = a0 + side * rad(a); all.push({ a, p: [start[0] + (c[0] + R * Math.cos(t)) / kx, start[1] + (c[1] + R * Math.sin(t)) / ky], via: false }); }
+  all.sort((x, y) => x.a - y.a);
+  return { pts: [start, ...all.map((q) => q.p), start], keep: all.flatMap((q, i) => (q.via ? [i + 1] : [])), tight: R > radius };
+}
+
 /** A loop of about the requested length. bearing: the side it goes to (0 = north). Another bearing gives another loop. */
-export async function roundTrip(start: Point, meters: number, bearing: number, avoid: Point[][] = []) {
+export async function roundTrip(start: Point, meters: number, bearing: number, avoid: Point[][] = [], via: Point[] = []) {
   const until = Date.now() + 24_000, exclude = avoid.flatMap((a) => blocks(a, Math.max(2, Math.floor(30 / avoid.length))));
   let best: { f: Found; score: number; bad: number; bearing: number } | null = null, last: unknown = null;
   let dir = bearing, radius = meters / (2 * Math.PI) / 1.25; // roads are about a quarter longer than the circle
   for (let i = 0; i < 7 && (!i || Date.now() < until - 4000); i++) {
-    const centre = move(start, dir, radius);
-    const pts: Point[] = [start, ...[90, 180, 270].map((a) => move(centre, dir + 180 + a, radius)), start];
+    const { pts, keep, tight } = shape(start, dir, radius, via);
     try {
-      const f = trimSpurs(await find(pts, 600, until, exclude)), m = length(f.line);
+      const f = trimSpurs(await find(pts, 600, until, exclude), keep), m = length(f.line);
       const runs = avoid.length ? along(f.line, avoid, [start]) : [], bad = runs.reduce((n, x) => n + length(x), 0), off = Math.abs(m - meters) / meters;
       if (!best || off + bad / 100 < best.score) best = { f, score: off + bad / 100, bad, bearing: dir };
-      if (off <= 0.06 && !bad) break;
+      if ((off <= 0.06 || (tight && m > meters)) && !bad) break; // tight: the places are too far away for this length
       exclude.push(...runs.flatMap((x) => blocks(x, 5)));
       if (off > 0.06) radius *= Math.min(1.8, Math.max(0.5, meters / Math.max(m, 1)));
     } catch (e) {
       last = e;
       if (best || !/No path/.test(String(e))) break;
-      dir = (dir + 100) % 360; // the sea or a lake: try another side
+      dir = (dir + (via.length ? 180 : 100)) % 360; // the sea or a lake: try another side
     }
   }
   if (!best) throw last instanceof Error ? last : new Error("No loop found here");

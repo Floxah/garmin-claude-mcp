@@ -72,7 +72,7 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `updateHrZones` | Changes those zones in intervals.icu and, if asked, recalculates past activities |
 | `getActivityMetrics` | Training effect, recovery time\*, training load and the result of every workout step |
 | `getMapTiles`, `searchPlace` | Map and address search for the sport app (PDOK, the Netherlands) |
-| `getRunRoute`, `getRoundTrip` | Running route over existing paths, or a loop of a given length (BRouter) |
+| `getRunRoute`, `getRoundTrip` | Running route over existing paths, or a loop of a given length, optionally avoiding roads (FOSSGIS) |
 | `getGarminDaily`\* | Body Battery, stress, sleep stages and HRV status per day |
 
 \* Needs a Garmin Personal API key.
@@ -89,7 +89,7 @@ Recovery time is read from an undocumented part of the original activity file, s
 
 ## Map and routes
 
-The route screen of the sport app gets its map and routes through this connector. No keys are needed. Coordinates of a route go to `brouter.de`, map positions and searches to PDOK; nothing else is sent. Both are free public services without a guarantee, so the app keeps working when they are down. Map: © Kadaster (CC BY 4.0). Routes: © OpenStreetMap contributors (ODbL).
+The route screen of the sport app gets its map and routes through this connector. No keys are needed. Coordinates of a route go to FOSSGIS (`routing.openstreetmap.de`, and `valhalla1.openstreetmap.de` for avoiding roads or when the first is down), at most one request per second each, map positions and searches to PDOK; nothing else is sent. Both are free public services without a guarantee, so the app keeps working when they are down. Map: © Kadaster (CC BY 4.0). Routes: © OpenStreetMap contributors (ODbL).
 
 ## Tests
 

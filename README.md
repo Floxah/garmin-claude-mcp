@@ -73,6 +73,7 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `getActivityMetrics` | Training effect, recovery time\*, training load and the result of every workout step |
 | `getMapTiles`, `searchPlace` | Map and address search for the sport app (PDOK, the Netherlands) |
 | `getRunRoute`, `getRoundTrip` | Running route over existing paths, or a loop of a given length, optionally avoiding roads (FOSSGIS) |
+| `shareRoute` | Puts a route online as GPX behind a link that cannot be guessed, to open it in Garmin Connect as a course |
 | `getGarminDaily`\* | Body Battery, stress, sleep stages and HRV status per day |
 
 \* Needs a Garmin Personal API key.

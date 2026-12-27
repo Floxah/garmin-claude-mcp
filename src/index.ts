@@ -8,6 +8,7 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { activityMetrics, fitFromZip } from "./fit";
 import { GarminPersonal } from "./garmin";
 import { decode, MAX_POINTS, MAX_TILES, mapTiles, roundTrip, route, searchPlace, townAt, type Point } from "./maps";
+import { rememberOrigin, routeFile, shareRoute } from "./share";
 import { zoneTops } from "./zones";
 
 const BASE = "https://intervals.icu/api/v1";
@@ -36,7 +37,7 @@ function sportSummary(s: any) {
 }
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.5.0" });
+  server = new McpServer({ name: "Garmin coach (intervals.icu)", version: "1.6.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -526,6 +527,14 @@ WeightTraining reaches the watch only as timed steps (no exercises, reps or weig
     );
 
     this.server.tool(
+      "shareRoute",
+      "Puts a running route online as a GPX file and returns the link, so that a phone can open it in Garmin Connect as a course. Anyone with the link can open it. The same id keeps the same link.",
+      { id: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/), name: z.string().trim().min(1).max(80), line: z.string().min(4).max(60000).describe("Encoded polyline, 5 decimals") },
+      { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      async ({ id, name, line }) => json({ url: await shareRoute((this.env as any).OAUTH_KV, id, name, line) }),
+    );
+
+    this.server.tool(
       "deleteEvent",
       "Delete a planned workout. Refuses anything that is not a planned workout (category WORKOUT).",
       { eventId: z.number().int().describe("Event id from listUpcomingEvents") },
@@ -622,6 +631,7 @@ async function sameSecret(a: string, b: string) {
 const defaultHandler = {
   async fetch(request: Request, env: any) {
     const url = new URL(request.url);
+    if (request.method === "GET" || request.method === "HEAD") { const f = await routeFile(env.OAUTH_KV, url.pathname); if (f) return f; }
     if (url.pathname !== "/authorize") return new Response("Not found", { status: 404 });
     const page = (nonce: string, error: string, status = 200) => new Response(loginPage(nonce, error), { status, headers: PAGE_HEADERS });
 
@@ -662,7 +672,7 @@ const defaultHandler = {
   },
 };
 
-export default new OAuthProvider({
+const provider = new OAuthProvider({
   apiRoute: "/mcp",
   apiHandler: MyMCP.serve("/mcp") as any,
   defaultHandler: defaultHandler as any,
@@ -670,3 +680,10 @@ export default new OAuthProvider({
   tokenEndpoint: "/token",
   clientRegistrationEndpoint: "/register",
 });
+
+export default {
+  async fetch(request: Request, env: any, ctx: ExecutionContext) {
+    ctx.waitUntil(rememberOrigin(env.OAUTH_KV, new URL(request.url)).catch(() => {}));
+    return provider.fetch(request, env, ctx);
+  },
+};
